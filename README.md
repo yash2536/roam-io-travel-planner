@@ -13,6 +13,13 @@ A full-stack college project built with React, FastAPI, SQLite, Groq AI, OpenStr
 - Save, open and delete trips using SQLite.
 - Export itinerary to PDF.
 - Share a copied trip summary.
+- ## 🌐 Live Demo
+
+**Live Website:** https://roam-io-travel-planner-4jau0imte.vercel.app/
+
+**GitHub Source Code:** https://github.com/yash2536/roam-io-travel-planner
+
+**Backend API Documentation:** https://roam-io-travel-planner.onrender.com/docs
 
 ## Project structure
 ```

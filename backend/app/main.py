@@ -1,9 +1,9 @@
-
 import os
 import json
 import io
 import logging
-from pathlib import Path
+
+from datetime import datetime, timezone
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -26,9 +26,16 @@ from .schemas import TripRequest, SaveTripRequest
 from .planner import generate_plan
 
 
+# --------------------------------------------------
+# DATABASE AND APPLICATION SETUP
+# --------------------------------------------------
+
 Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="Roam.io Travel Planner API", version="1.1.0")
+app = FastAPI(
+    title="Roam.io Travel Planner API",
+    version="1.2.0"
+)
 
 origins = os.getenv(
     "FRONTEND_ORIGIN",
@@ -44,29 +51,51 @@ app.add_middleware(
 )
 
 
+# --------------------------------------------------
+# HOME AND HEALTH
+# --------------------------------------------------
+
 @app.get("/")
 def home():
-    return {"message": "Roam.io API is running"}
+    return {
+        "message": "Roam.io API is running"
+    }
 
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    return {
+        "status": "ok"
+    }
 
+
+# --------------------------------------------------
+# AI TRIP GENERATION
+# --------------------------------------------------
 
 @app.post("/api/plan")
 def create_plan(request: TripRequest):
+
     try:
         place_data = destination_places(request.destination)
         verified_places = place_data.get("places", [])
+
     except Exception:
+        logging.exception("Attraction search failed during trip generation")
         verified_places = []
 
     return generate_plan(request, verified_places)
 
 
+# --------------------------------------------------
+# SAVE TRIPS
+# --------------------------------------------------
+
 @app.post("/api/trips")
-def save_trip(payload: SaveTripRequest, db: Session = Depends(get_db)):
+def save_trip(
+    payload: SaveTripRequest,
+    db: Session = Depends(get_db)
+):
     trip = payload.trip
 
     item = SavedTrip(
@@ -80,12 +109,22 @@ def save_trip(payload: SaveTripRequest, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(item)
 
-    return {"id": item.id, "message": "Trip saved"}
+    return {
+        "id": item.id,
+        "message": "Trip saved"
+    }
 
+
+# --------------------------------------------------
+# LIST SAVED TRIPS
+# --------------------------------------------------
 
 @app.get("/api/trips")
 def list_trips(db: Session = Depends(get_db)):
-    rows = db.query(SavedTrip).order_by(SavedTrip.id.desc()).all()
+
+    rows = db.query(SavedTrip).order_by(
+        SavedTrip.id.desc()
+    ).all()
 
     return [
         {
@@ -98,8 +137,15 @@ def list_trips(db: Session = Depends(get_db)):
     ]
 
 
+# --------------------------------------------------
+# GET SINGLE TRIP
+# --------------------------------------------------
+
 @app.get("/api/trips/{trip_id}")
-def get_trip(trip_id: int, db: Session = Depends(get_db)):
+def get_trip(
+    trip_id: int,
+    db: Session = Depends(get_db)
+):
     row = db.query(SavedTrip).filter(
         SavedTrip.id == trip_id
     ).first()
@@ -110,8 +156,15 @@ def get_trip(trip_id: int, db: Session = Depends(get_db)):
     return json.loads(row.trip_json)
 
 
+# --------------------------------------------------
+# DELETE SAVED TRIP
+# --------------------------------------------------
+
 @app.delete("/api/trips/{trip_id}")
-def delete_trip(trip_id: int, db: Session = Depends(get_db)):
+def delete_trip(
+    trip_id: int,
+    db: Session = Depends(get_db)
+):
     row = db.query(SavedTrip).filter(
         SavedTrip.id == trip_id
     ).first()
@@ -122,15 +175,23 @@ def delete_trip(trip_id: int, db: Session = Depends(get_db)):
     db.delete(row)
     db.commit()
 
-    return {"message": "Trip deleted"}
+    return {
+        "message": "Trip deleted"
+    }
+
+
+# --------------------------------------------------
+# WEATHER API - MET NORWAY
+# --------------------------------------------------
 
 @app.get("/api/weather")
 def weather(city: str):
+
     import requests
-    from datetime import datetime, timezone
 
     try:
-        # 1. Find the destination coordinates
+
+        # Find destination coordinates
         geo_response = requests.get(
             "https://nominatim.openstreetmap.org/search",
             params={
@@ -139,7 +200,10 @@ def weather(city: str):
                 "limit": 5
             },
             headers={
-                "User-Agent": "Roam.io-TravelPlanner/1.1 (https://github.com/yash2536/roam-io-travel-planner)"
+                "User-Agent": (
+                    "Roam.io-TravelPlanner/1.2 "
+                    "(https://github.com/yash2536/roam-io-travel-planner)"
+                )
             },
             timeout=15
         )
@@ -148,12 +212,16 @@ def weather(city: str):
         results = geo_response.json()
 
         if not results:
-            raise HTTPException(404, "Destination not found")
+            raise HTTPException(
+                404,
+                "Destination not found"
+            )
 
         place = next(
             (
                 item for item in results
-                if item.get("name", "").casefold() == city.strip().casefold()
+                if item.get("name", "").casefold()
+                == city.strip().casefold()
             ),
             results[0]
         )
@@ -161,17 +229,25 @@ def weather(city: str):
         lat = round(float(place["lat"]), 4)
         lon = round(float(place["lon"]), 4)
 
-        # 2. Cache forecasts for three hours
-        cache = getattr(app.state, "weather_cache", {})
+        # Three-hour weather cache
+        cache = getattr(
+            app.state,
+            "weather_cache",
+            {}
+        )
+
         cache_key = f"{lat},{lon}"
-        now = datetime.now(timezone.utc).timestamp()
+
+        now = datetime.now(
+            timezone.utc
+        ).timestamp()
 
         cached = cache.get(cache_key)
 
         if cached and now - cached["time"] < 10800:
             return cached["data"]
 
-        # 3. Request forecast from MET Norway
+        # Request weather from MET Norway
         response = requests.get(
             "https://api.met.no/weatherapi/locationforecast/2.0/compact",
             params={
@@ -179,97 +255,159 @@ def weather(city: str):
                 "lon": lon
             },
             headers={
-                "User-Agent": "Roam.io-TravelPlanner/1.1 (https://github.com/yash2536/roam-io-travel-planner)"
+                "User-Agent": (
+                    "Roam.io-TravelPlanner/1.2 "
+                    "(https://github.com/yash2536/roam-io-travel-planner)"
+                )
             },
             timeout=20
         )
 
         response.raise_for_status()
+
         raw = response.json()
 
-        timeseries = raw.get("properties", {}).get("timeseries", [])
+        timeseries = raw.get(
+            "properties", {}
+        ).get("timeseries", [])
 
         if not timeseries:
-            raise HTTPException(503, "Weather forecast is unavailable")
+            raise HTTPException(
+                503,
+                "Weather forecast is unavailable"
+            )
 
-        # 4. Convert MET weather symbols into weather codes
+        # Convert MET weather symbols to weather codes
         def weather_code(symbol):
+
             symbol = (symbol or "").lower()
 
             if "thunder" in symbol:
                 return 95
+
             if "snow" in symbol:
                 return 71
+
             if "sleet" in symbol:
                 return 66
+
             if "fog" in symbol:
                 return 45
+
             if "heavyrain" in symbol:
                 return 65
+
             if "rain" in symbol:
                 return 61
+
             if "showers" in symbol:
                 return 80
-            if "cloudy" in symbol:
-                return 3
+
             if "partlycloudy" in symbol:
                 return 2
+
+            if "cloudy" in symbol:
+                return 3
+
             if "fair" in symbol:
                 return 1
 
             return 0
 
         def get_symbol(entry):
+
             data = entry.get("data", {})
-            next_data = data.get("next_1_hours", {})
+
+            next_data = data.get(
+                "next_1_hours", {}
+            )
+
             if not next_data:
-                next_data = data.get("next_6_hours", {})
+                next_data = data.get(
+                    "next_6_hours", {}
+                )
 
-            return next_data.get("summary", {}).get("symbol_code", "")
+            return next_data.get(
+                "summary", {}
+            ).get("symbol_code", "")
 
-        # 5. Current weather
+        # Current weather
         first = timeseries[0]
+
         details = first["data"]["instant"]["details"]
 
         current = {
             "time": first["time"],
-            "temperature_2m": details.get("air_temperature"),
-            "relative_humidity_2m": details.get("relative_humidity"),
+
+            "temperature_2m": details.get(
+                "air_temperature"
+            ),
+
+            "relative_humidity_2m": details.get(
+                "relative_humidity"
+            ),
+
             "precipitation": first["data"].get(
                 "next_1_hours", {}
-            ).get("details", {}).get("precipitation_amount", 0),
-            "weather_code": weather_code(get_symbol(first)),
+            ).get(
+                "details", {}
+            ).get(
+                "precipitation_amount", 0
+            ),
+
+            "weather_code": weather_code(
+                get_symbol(first)
+            ),
+
             "wind_speed_10m": round(
-                details.get("wind_speed", 0) * 3.6, 1
+                details.get("wind_speed", 0) * 3.6,
+                1
             )
         }
 
-        # 6. Build daily forecast
+        # Build daily forecast
         daily_groups = {}
 
         for entry in timeseries:
+
             day = entry["time"][:10]
+
             instant = entry["data"]["instant"]["details"]
-            group = daily_groups.setdefault(day, {
-                "temps": [],
-                "codes": [],
-                "rain": [],
-                "wind": []
-            })
+
+            group = daily_groups.setdefault(
+                day,
+                {
+                    "temps": [],
+                    "codes": [],
+                    "rain": [],
+                    "wind": []
+                }
+            )
 
             temp = instant.get("air_temperature")
+
             if temp is not None:
                 group["temps"].append(temp)
 
-            group["codes"].append(weather_code(get_symbol(entry)))
+            group["codes"].append(
+                weather_code(get_symbol(entry))
+            )
 
-            next_data = entry["data"].get("next_6_hours", {})
-            rain = next_data.get("details", {}).get("precipitation_amount")
+            next_data = entry["data"].get(
+                "next_6_hours", {}
+            )
+
+            rain = next_data.get(
+                "details", {}
+            ).get(
+                "precipitation_amount"
+            )
 
             if rain is not None:
                 group["rain"].append(rain)
 
             wind = instant.get("wind_speed")
+
             if wind is not None:
                 group["wind"].append(wind * 3.6)
 
@@ -285,19 +423,25 @@ def weather(city: str):
         }
 
         for day in dates:
+
             group = daily_groups[day]
 
             daily["weather_code"].append(
-                max(set(group["codes"]), key=group["codes"].count)
+                max(
+                    set(group["codes"]),
+                    key=group["codes"].count
+                )
                 if group["codes"] else 0
             )
 
             daily["temperature_2m_max"].append(
-                round(max(group["temps"]), 1) if group["temps"] else None
+                round(max(group["temps"]), 1)
+                if group["temps"] else None
             )
 
             daily["temperature_2m_min"].append(
-                round(min(group["temps"]), 1) if group["temps"] else None
+                round(min(group["temps"]), 1)
+                if group["temps"] else None
             )
 
             daily["precipitation_sum"].append(
@@ -305,27 +449,39 @@ def weather(city: str):
             )
 
             daily["wind_speed_10m_max"].append(
-                round(max(group["wind"]), 1) if group["wind"] else 0
+                round(max(group["wind"]), 1)
+                if group["wind"] else 0
             )
 
-        # 7. Weather alerts
+        # Weather alerts
         alerts = []
         alternatives = []
 
         code = current["weather_code"]
+
         temperature = current["temperature_2m"] or 0
         wind = current["wind_speed_10m"] or 0
         rain = current["precipitation"] or 0
 
         if code >= 95:
-            alerts.append("Thunderstorm conditions detected.")
+
+            alerts.append(
+                "Thunderstorm conditions detected."
+            )
+
             alternatives.extend([
                 "Museums and indoor attractions",
                 "Indoor cultural activities"
             ])
 
-        elif code in (51, 53, 55, 61, 63, 65, 80, 81, 82):
-            alerts.append("Rain is expected. Consider indoor activities.")
+        elif code in (
+            51, 53, 55, 61, 63, 65, 80, 81, 82
+        ):
+
+            alerts.append(
+                "Rain is expected. Consider indoor activities."
+            )
+
             alternatives.extend([
                 "Museums and galleries",
                 "Indoor heritage attractions",
@@ -333,33 +489,60 @@ def weather(city: str):
             ])
 
         if rain >= 2:
-            alerts.append("Significant precipitation is possible.")
+
+            alerts.append(
+                "Significant precipitation is possible."
+            )
 
         if wind >= 40:
-            alerts.append("Strong winds detected.")
-            alternatives.append("Indoor sightseeing")
+
+            alerts.append(
+                "Strong winds detected."
+            )
+
+            alternatives.append(
+                "Indoor sightseeing"
+            )
 
         if temperature >= 38:
-            alerts.append("High temperatures detected.")
+
+            alerts.append(
+                "High temperatures detected."
+            )
+
             alternatives.extend([
                 "Air-conditioned attractions",
                 "Indoor dining"
             ])
 
         if not alerts:
-            alerts.append("No major weather-related warning detected.")
+
+            alerts.append(
+                "No major weather-related warning detected."
+            )
 
         result = {
-            "location": place.get("display_name", city),
+            "location": place.get(
+                "display_name",
+                city
+            ),
+
             "current": current,
+
             "daily": daily,
+
             "alerts": alerts,
-            "alternative_activities": list(dict.fromkeys(alternatives)),
+
+            "alternative_activities": list(
+                dict.fromkeys(alternatives)
+            ),
+
             "source": "MET Norway",
+
             "updated_at": current["time"]
         }
 
-        # Save forecast in memory for three hours
+        # Save forecast in cache
         cache[cache_key] = {
             "time": now,
             "data": result
@@ -373,24 +556,36 @@ def weather(city: str):
         raise
 
     except Exception:
-        logging.exception("Weather service failed")
+
+        logging.exception(
+            "Weather service failed"
+        )
+
         raise HTTPException(
             502,
             "Weather service is temporarily unavailable."
         )
 
 
+# --------------------------------------------------
+# REAL ATTRACTION SEARCH - OPENSTREETMAP
+# --------------------------------------------------
+
 @app.get("/api/places")
 def destination_places(city: str):
-    """Return named OpenStreetMap attractions near a geocoded destination."""
 
     import requests
 
     headers = {
-        "User-Agent": "Roam.io-StudentTravelPlanner/1.1 (educational project)"
+        "User-Agent": (
+            "Roam.io-StudentTravelPlanner/1.2 "
+            "(educational project)"
+        )
     }
 
     try:
+
+        # Find destination coordinates
         geo_response = requests.get(
             "https://nominatim.openstreetmap.org/search",
             params={
@@ -403,27 +598,46 @@ def destination_places(city: str):
         )
 
         geo_response.raise_for_status()
+
         matches = geo_response.json()
 
         if not matches:
+
             raise HTTPException(
                 404,
-                "Destination could not be found. Try adding its state or country."
+                "Destination could not be found. "
+                "Try adding its state or country."
             )
 
         lat = float(matches[0]["lat"])
         lon = float(matches[0]["lon"])
 
+        # Expanded attraction search: 30 km
         query = (
-            f'[out:json][timeout:15];('
-            f'nwr(around:8000,{lat},{lon})["name"]["tourism"~"attraction|museum|viewpoint|zoo|theme_park|gallery|aquarium"];'
-            f'nwr(around:8000,{lat},{lon})["name"]["historic"];'
-            f'nwr(around:8000,{lat},{lon})["name"]["natural"~"beach|waterfall|cave|peak"];'
-            f'nwr(around:8000,{lat},{lon})["name"]["leisure"~"park|garden"];'
-            f'nwr(around:8000,{lat},{lon})["name"]["amenity"="place_of_worship"];'
-            f');out center tags 45;'
+            f'[out:json][timeout:25];('
+
+            f'nwr(around:30000,{lat},{lon})'
+            f'["name"]["tourism"];'
+
+            f'nwr(around:30000,{lat},{lon})'
+            f'["name"]["historic"];'
+
+            f'nwr(around:30000,{lat},{lon})'
+            f'["name"]["natural"];'
+
+            f'nwr(around:30000,{lat},{lon})'
+            f'["name"]["leisure"];'
+
+            f'nwr(around:30000,{lat},{lon})'
+            f'["name"]["amenity"="place_of_worship"];'
+
+            f'nwr(around:30000,{lat},{lon})'
+            f'["name"]["waterway"="waterfall"];'
+
+            f');out center tags 100;'
         )
 
+        # Multiple Overpass servers
         overpass_urls = [
             "https://overpass.kumi.systems/api/interpreter",
             "https://overpass-api.de/api/interpreter",
@@ -433,48 +647,82 @@ def destination_places(city: str):
         overpass = None
 
         for url in overpass_urls:
+
             try:
+
                 candidate = requests.post(
                     url,
-                    data={"data": query},
+                    data={
+                        "data": query
+                    },
                     headers=headers,
-                    timeout=30
+                    timeout=35
                 )
 
                 candidate.raise_for_status()
+
                 overpass = candidate
+
                 break
 
             except requests.RequestException:
-                logging.exception("Overpass server failed: %s", url)
 
-        # Graceful fallback if all Overpass servers fail
+                logging.exception(
+                    "Overpass server failed: %s",
+                    url
+                )
+
+        # Graceful fallback
         if overpass is None:
+
             return {
-                "destination": matches[0].get("display_name", city),
+                "destination": matches[0].get(
+                    "display_name",
+                    city
+                ),
+
                 "places": [],
+
                 "source": "OpenStreetMap",
-                "message": "Live attraction search is temporarily unavailable."
+
+                "message": (
+                    "Live attraction search is temporarily unavailable."
+                )
             }
 
-        elements = overpass.json().get("elements", [])
+        elements = overpass.json().get(
+            "elements",
+            []
+        )
 
         results = []
         seen = set()
 
         for item in elements:
+
             tags = item.get("tags", {})
+
             name = tags.get("name")
 
-            if not name or name.casefold() in seen:
+            if not name:
+                continue
+
+            if name.casefold() in seen:
                 continue
 
             seen.add(name.casefold())
 
             center = item.get("center", {})
 
-            plat = item.get("lat", center.get("lat"))
-            plon = item.get("lon", center.get("lon"))
+            plat = item.get(
+                "lat",
+                center.get("lat")
+            )
+
+            plon = item.get(
+                "lon",
+                center.get("lon")
+            )
 
             if plat is None or plon is None:
                 continue
@@ -485,20 +733,33 @@ def destination_places(city: str):
                 or tags.get("natural")
                 or tags.get("leisure")
                 or tags.get("amenity")
+                or tags.get("waterway")
                 or "attraction"
-            ).replace("_", " ").title()
+            ).replace(
+                "_",
+                " "
+            ).title()
 
             results.append({
+
                 "name": name,
+
                 "category": category,
-                "description": tags.get("description")
-                or f"{category} near {matches[0].get('name', city)}.",
+
+                "description": (
+                    tags.get("description")
+                    or f"{category} near {matches[0].get('name', city)}."
+                ),
+
                 "latitude": float(plat),
+
                 "longitude": float(plon),
+
                 "osm_url": (
                     f"https://www.openstreetmap.org/"
                     f"{item.get('type')}/{item.get('id')}"
                 ),
+
                 "source": "OpenStreetMap"
             })
 
@@ -506,11 +767,20 @@ def destination_places(city: str):
                 break
 
         return {
-            "destination": matches[0].get("display_name", city),
+
+            "destination": matches[0].get(
+                "display_name",
+                city
+            ),
+
             "places": results,
+
             "source": "OpenStreetMap contributors",
+
             "message": (
-                None if results else
+                None
+                if results
+                else
                 "No named attractions were found nearby. "
                 "Try a more specific destination."
             )
@@ -520,16 +790,25 @@ def destination_places(city: str):
         raise
 
     except Exception:
-        logging.exception("Real-place search failed")
+
+        logging.exception(
+            "Real-place search failed"
+        )
 
         raise HTTPException(
             502,
-            "Real-place search is temporarily unavailable. Please try again shortly."
+            "Real-place search is temporarily unavailable. "
+            "Please try again shortly."
         )
 
 
+# --------------------------------------------------
+# PDF EXPORT
+# --------------------------------------------------
+
 @app.post("/api/pdf")
 def export_pdf(payload: SaveTripRequest):
+
     trip = payload.trip
 
     buffer = io.BytesIO()
@@ -546,20 +825,34 @@ def export_pdf(payload: SaveTripRequest):
     styles = getSampleStyleSheet()
 
     story = [
-        Paragraph(trip.get("title", "Travel Itinerary"), styles["Title"]),
-        Paragraph(trip.get("summary", ""), styles["BodyText"]),
+
+        Paragraph(
+            trip.get("title", "Travel Itinerary"),
+            styles["Title"]
+        ),
+
+        Paragraph(
+            trip.get("summary", ""),
+            styles["BodyText"]
+        ),
+
         Spacer(1, 12)
     ]
 
-    b = trip.get("budget", {})
+    budget = trip.get("budget", {})
 
     story.append(
-        Paragraph("Estimated Budget (not live prices)", styles["Heading2"])
+        Paragraph(
+            "Estimated Budget (not live prices)",
+            styles["Heading2"]
+        )
     )
 
-    rows = [["Category", "Estimated cost"]]
+    rows = [
+        ["Category", "Estimated cost"]
+    ]
 
-    for k in [
+    for key in [
         "transport",
         "accommodation",
         "food",
@@ -569,28 +862,60 @@ def export_pdf(payload: SaveTripRequest):
         "total",
         "remaining"
     ]:
+
         rows.append([
-            k.title(),
-            f'{b.get("currency", "INR")} {b.get(k, 0)}'
+            key.title(),
+
+            f'{budget.get("currency", "INR")} '
+            f'{budget.get(key, 0)}'
         ])
 
-    table = Table(rows, colWidths=[250, 220])
+    table = Table(
+        rows,
+        colWidths=[250, 220]
+    )
 
     table.setStyle(
         TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#dff3ed")),
-            ("GRID", (0, 0), (-1, -1), .5, colors.grey),
-            ("PADDING", (0, 0), (-1, -1), 7)
+
+            (
+                "BACKGROUND",
+                (0, 0),
+                (-1, 0),
+                colors.HexColor("#dff3ed")
+            ),
+
+            (
+                "GRID",
+                (0, 0),
+                (-1, -1),
+                .5,
+                colors.grey
+            ),
+
+            (
+                "PADDING",
+                (0, 0),
+                (-1, -1),
+                7
+            )
         ])
     )
 
     story += [
+
         table,
+
         Spacer(1, 14),
-        Paragraph("Daily itinerary", styles["Heading2"])
+
+        Paragraph(
+            "Daily itinerary",
+            styles["Heading2"]
+        )
     ]
 
     for day in trip.get("days", []):
+
         story.append(
             Paragraph(
                 f'Day {day.get("day")} — {day.get("date", "")}',
@@ -598,13 +923,22 @@ def export_pdf(payload: SaveTripRequest):
             )
         )
 
-        for slot in ["morning", "afternoon", "evening"]:
+        for slot in [
+            "morning",
+            "afternoon",
+            "evening"
+        ]:
+
             for activity in day.get(slot, []):
+
                 story.append(
                     Paragraph(
-                        f'{slot.title()}: {activity.get("place", "")} — '
+
+                        f'{slot.title()}: '
+                        f'{activity.get("place", "")} — '
                         f'{activity.get("activity", "")} '
                         f'({activity.get("duration", "")})',
+
                         styles["BodyText"]
                     )
                 )
@@ -618,28 +952,34 @@ def export_pdf(payload: SaveTripRequest):
 
         story.append(
             Paragraph(
-                f'Estimated daily cost: {day.get("estimated_cost", 0)}',
+                f'Estimated daily cost: '
+                f'{day.get("estimated_cost", 0)}',
                 styles["BodyText"]
             )
         )
 
-        story.append(Spacer(1, 8))
+        story.append(
+            Spacer(1, 8)
+        )
 
     story.append(
         Paragraph(
-            "Verify all prices, availability, opening hours and schedules "
-            "with providers before travel.",
+            "Verify all prices, availability, opening hours "
+            "and schedules with providers before travel.",
             styles["Italic"]
         )
     )
 
-    doc.build(buffer)
+    doc.build(story)
+
     buffer.seek(0)
 
     return StreamingResponse(
         buffer,
         media_type="application/pdf",
         headers={
-            "Content-Disposition": "attachment; filename=travel-itinerary.pdf"
+            "Content-Disposition": (
+                "attachment; filename=travel-itinerary.pdf"
+            )
         }
     )

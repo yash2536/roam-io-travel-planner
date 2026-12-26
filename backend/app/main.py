@@ -148,10 +148,29 @@ def destination_places(city: str):
             f'nwr(around:18000,{lat},{lon})["name"]["amenity"="place_of_worship"];'
             f');out center tags 45;'
         )
-        overpass = requests.post(
+        overpass_urls = [
+            "https://overpass.kumi.systems/api/interpreter",
             "https://overpass-api.de/api/interpreter",
-            data={"data": query}, headers=headers, timeout=30
-        )
+            "https://overpass.private.coffee/api/interpreter"
+        ]
+
+        overpass = None
+        for url in overpass_urls:
+            try:
+                candidate = requests.post(
+                    url,
+                    data={"data": query},
+                    headers=headers,
+                    timeout=30
+                )
+                candidate.raise_for_status()
+                overpass = candidate
+                break
+            except requests.RequestException:
+                logging.exception("Overpass server failed: %s", url)
+
+        if overpass is None:
+            raise HTTPException(502, "Map search is temporarily unavailable.")
         overpass.raise_for_status()
         elements = overpass.json().get("elements", [])
         results, seen = [], set()

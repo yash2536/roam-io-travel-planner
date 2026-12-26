@@ -124,16 +124,13 @@ def delete_trip(trip_id: int, db: Session = Depends(get_db)):
 
     return {"message": "Trip deleted"}
 
-
-
-
 @app.get("/api/weather")
 def weather(city: str):
     import requests
-    import time
+    from datetime import datetime, timezone
 
     try:
-        # Step 1: Find the correct destination using OpenStreetMap
+        # 1. Find the destination coordinates
         geo_response = requests.get(
             "https://nominatim.openstreetmap.org/search",
             params={
@@ -142,7 +139,7 @@ def weather(city: str):
                 "limit": 5
             },
             headers={
-                "User-Agent": "Roam.io-StudentTravelPlanner/1.1"
+                "User-Agent": "Roam.io-TravelPlanner/1.1 (https://github.com/yash2536/roam-io-travel-planner)"
             },
             timeout=15
         )
@@ -153,7 +150,6 @@ def weather(city: str):
         if not results:
             raise HTTPException(404, "Destination not found")
 
-        # Prefer an exact city-name match
         place = next(
             (
                 item for item in results
@@ -162,149 +158,216 @@ def weather(city: str):
             results[0]
         )
 
-        latitude = float(place["lat"])
-        longitude = float(place["lon"])
+        lat = round(float(place["lat"]), 4)
+        lon = round(float(place["lon"]), 4)
 
-        # Step 2: Request forecast with retry for rate limits
-        forecast_url = "https://api.open-meteo.com/v1/forecast"
+        # 2. Cache forecasts for three hours
+        cache = getattr(app.state, "weather_cache", {})
+        cache_key = f"{lat},{lon}"
+        now = datetime.now(timezone.utc).timestamp()
 
-        params = {
-            "latitude": latitude,
-            "longitude": longitude,
-            "current": (
-                "temperature_2m,relative_humidity_2m,"
-                "precipitation,weather_code,wind_speed_10m"
-            ),
-            "daily": (
-                "weather_code,temperature_2m_max,temperature_2m_min,"
-                "precipitation_probability_max,precipitation_sum,"
-                "wind_speed_10m_max"
-            ),
-            "timezone": "auto",
-            "forecast_days": 7
+        cached = cache.get(cache_key)
+
+        if cached and now - cached["time"] < 10800:
+            return cached["data"]
+
+        # 3. Request forecast from MET Norway
+        response = requests.get(
+            "https://api.met.no/weatherapi/locationforecast/2.0/compact",
+            params={
+                "lat": lat,
+                "lon": lon
+            },
+            headers={
+                "User-Agent": "Roam.io-TravelPlanner/1.1 (https://github.com/yash2536/roam-io-travel-planner)"
+            },
+            timeout=20
+        )
+
+        response.raise_for_status()
+        raw = response.json()
+
+        timeseries = raw.get("properties", {}).get("timeseries", [])
+
+        if not timeseries:
+            raise HTTPException(503, "Weather forecast is unavailable")
+
+        # 4. Convert MET weather symbols into weather codes
+        def weather_code(symbol):
+            symbol = (symbol or "").lower()
+
+            if "thunder" in symbol:
+                return 95
+            if "snow" in symbol:
+                return 71
+            if "sleet" in symbol:
+                return 66
+            if "fog" in symbol:
+                return 45
+            if "heavyrain" in symbol:
+                return 65
+            if "rain" in symbol:
+                return 61
+            if "showers" in symbol:
+                return 80
+            if "cloudy" in symbol:
+                return 3
+            if "partlycloudy" in symbol:
+                return 2
+            if "fair" in symbol:
+                return 1
+
+            return 0
+
+        def get_symbol(entry):
+            data = entry.get("data", {})
+            next_data = data.get("next_1_hours", {})
+            if not next_data:
+                next_data = data.get("next_6_hours", {})
+
+            return next_data.get("summary", {}).get("symbol_code", "")
+
+        # 5. Current weather
+        first = timeseries[0]
+        details = first["data"]["instant"]["details"]
+
+        current = {
+            "time": first["time"],
+            "temperature_2m": details.get("air_temperature"),
+            "relative_humidity_2m": details.get("relative_humidity"),
+            "precipitation": first["data"].get(
+                "next_1_hours", {}
+            ).get("details", {}).get("precipitation_amount", 0),
+            "weather_code": weather_code(get_symbol(first)),
+            "wind_speed_10m": round(
+                details.get("wind_speed", 0) * 3.6, 1
+            )
         }
 
-        response = None
+        # 6. Build daily forecast
+        daily_groups = {}
 
-        for attempt in range(3):
-            response = requests.get(
-                forecast_url,
-                params=params,
-                timeout=20
+        for entry in timeseries:
+            day = entry["time"][:10]
+            instant = entry["data"]["instant"]["details"]
+            group = daily_groups.setdefault(day, {
+                "temps": [],
+                "codes": [],
+                "rain": [],
+                "wind": []
+            })
+
+            temp = instant.get("air_temperature")
+            if temp is not None:
+                group["temps"].append(temp)
+
+            group["codes"].append(weather_code(get_symbol(entry)))
+
+            next_data = entry["data"].get("next_6_hours", {})
+            rain = next_data.get("details", {}).get("precipitation_amount")
+
+            if rain is not None:
+                group["rain"].append(rain)
+
+            wind = instant.get("wind_speed")
+            if wind is not None:
+                group["wind"].append(wind * 3.6)
+
+        dates = sorted(daily_groups)[:7]
+
+        daily = {
+            "time": dates,
+            "weather_code": [],
+            "temperature_2m_max": [],
+            "temperature_2m_min": [],
+            "precipitation_sum": [],
+            "wind_speed_10m_max": []
+        }
+
+        for day in dates:
+            group = daily_groups[day]
+
+            daily["weather_code"].append(
+                max(set(group["codes"]), key=group["codes"].count)
+                if group["codes"] else 0
             )
 
-            if response.status_code == 429:
-                if attempt < 2:
-                    retry_after = response.headers.get("Retry-After")
+            daily["temperature_2m_max"].append(
+                round(max(group["temps"]), 1) if group["temps"] else None
+            )
 
-                    try:
-                        wait = min(int(retry_after), 10) if retry_after else (3 * (attempt + 1))
-                    except ValueError:
-                        wait = 3 * (attempt + 1)
+            daily["temperature_2m_min"].append(
+                round(min(group["temps"]), 1) if group["temps"] else None
+            )
 
-                    time.sleep(wait)
-                    continue
+            daily["precipitation_sum"].append(
+                round(sum(group["rain"]), 1)
+            )
 
-                raise HTTPException(
-                    503,
-                    "Weather service is busy. Please try again later."
-                )
+            daily["wind_speed_10m_max"].append(
+                round(max(group["wind"]), 1) if group["wind"] else 0
+            )
 
-            response.raise_for_status()
-            break
-
-        data = response.json()
-        current = data.get("current", {})
-        daily = data.get("daily", {})
-
-        # Step 3: Generate weather alerts
+        # 7. Weather alerts
         alerts = []
         alternatives = []
 
-        code = int(current.get("weather_code", 0) or 0)
-
-        rain_chance = max(
-            (
-                int(v or 0)
-                for v in daily.get(
-                    "precipitation_probability_max", []
-                )[:2]
-            ),
-            default=0
-        )
-
-        max_temp = max(
-            (
-                float(v or 0)
-                for v in daily.get(
-                    "temperature_2m_max", []
-                )[:2]
-            ),
-            default=0
-        )
-
-        wind = float(current.get("wind_speed_10m", 0) or 0)
-        rain_now = float(current.get("precipitation", 0) or 0)
+        code = current["weather_code"]
+        temperature = current["temperature_2m"] or 0
+        wind = current["wind_speed_10m"] or 0
+        rain = current["precipitation"] or 0
 
         if code >= 95:
-            alerts.append(
-                "Thunderstorm conditions reported. "
-                "Avoid exposed outdoor activities."
-            )
+            alerts.append("Thunderstorm conditions detected.")
             alternatives.extend([
                 "Museums and indoor attractions",
-                "Covered markets",
                 "Indoor cultural activities"
             ])
 
-        elif (
-            code in (51, 53, 55, 61, 63, 65, 80, 81, 82)
-            or rain_chance >= 60
-            or rain_now >= 2
-        ):
-            alerts.append(
-                f"Rain is possible. Forecast precipitation "
-                f"probability: {rain_chance}%."
-            )
+        elif code in (51, 53, 55, 61, 63, 65, 80, 81, 82):
+            alerts.append("Rain is expected. Consider indoor activities.")
             alternatives.extend([
                 "Museums and galleries",
                 "Indoor heritage attractions",
-                "Covered food experiences"
+                "Covered markets"
             ])
+
+        if rain >= 2:
+            alerts.append("Significant precipitation is possible.")
 
         if wind >= 40:
-            alerts.append(
-                f"Strong winds reported or forecast: {round(wind)} km/h."
-            )
-            alternatives.extend([
-                "Indoor attractions",
-                "Low-exposure sightseeing"
-            ])
+            alerts.append("Strong winds detected.")
+            alternatives.append("Indoor sightseeing")
 
-        if max_temp >= 38:
-            alerts.append(
-                f"High temperatures expected: up to {round(max_temp)}°C."
-            )
+        if temperature >= 38:
+            alerts.append("High temperatures detected.")
             alternatives.extend([
                 "Air-conditioned attractions",
-                "Indoor dining",
-                "Early morning sightseeing"
+                "Indoor dining"
             ])
 
         if not alerts:
-            alerts.append(
-                "No major weather-related activity warning detected."
-            )
+            alerts.append("No major weather-related warning detected.")
 
-        return {
+        result = {
             "location": place.get("display_name", city),
             "current": current,
             "daily": daily,
             "alerts": alerts,
             "alternative_activities": list(dict.fromkeys(alternatives)),
-            "source": "Open-Meteo",
-            "updated_at": current.get("time")
+            "source": "MET Norway",
+            "updated_at": current["time"]
         }
+
+        # Save forecast in memory for three hours
+        cache[cache_key] = {
+            "time": now,
+            "data": result
+        }
+
+        app.state.weather_cache = cache
+
+        return result
 
     except HTTPException:
         raise

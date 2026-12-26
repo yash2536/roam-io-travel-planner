@@ -571,6 +571,7 @@ def weather(city: str):
 # REAL ATTRACTION SEARCH - OPENSTREETMAP
 # --------------------------------------------------
 
+
 @app.get("/api/places")
 def destination_places(city: str):
 
@@ -578,19 +579,18 @@ def destination_places(city: str):
 
     headers = {
         "User-Agent": (
-            "Roam.io-StudentTravelPlanner/1.2 "
-            "(educational project)"
+            "Roam.io-TravelPlanner/1.3 "
+            "(educational travel planning project)"
         )
     }
 
     try:
-
-        # Find destination coordinates
+        # 1. Find destination coordinates
         geo_response = requests.get(
             "https://nominatim.openstreetmap.org/search",
             params={
                 "format": "jsonv2",
-                "limit": 1,
+                "limit": 5,
                 "q": city
             },
             headers=headers,
@@ -598,21 +598,33 @@ def destination_places(city: str):
         )
 
         geo_response.raise_for_status()
-
         matches = geo_response.json()
 
         if not matches:
-
             raise HTTPException(
                 404,
                 "Destination could not be found. "
                 "Try adding its state or country."
             )
 
-        lat = float(matches[0]["lat"])
-        lon = float(matches[0]["lon"])
+        # Prefer an exact destination-name match
+        destination = next(
+            (
+                item for item in matches
+                if item.get("name", "").casefold()
+                == city.strip().casefold()
+            ),
+            matches[0]
+        )
 
-        # Expanded attraction search: 30 km
+        lat = float(destination["lat"])
+        lon = float(destination["lon"])
+
+        destination_name = destination.get(
+            "display_name", city
+        )
+
+        # 2. Try OpenStreetMap Overpass
         query = (
             f'[out:json][timeout:25];('
 
@@ -637,151 +649,178 @@ def destination_places(city: str):
             f');out center tags 100;'
         )
 
-        # Multiple Overpass servers
         overpass_urls = [
             "https://overpass.kumi.systems/api/interpreter",
             "https://overpass-api.de/api/interpreter",
             "https://overpass.private.coffee/api/interpreter"
         ]
 
-        overpass = None
-
         for url in overpass_urls:
-
             try:
-
-                candidate = requests.post(
+                response = requests.post(
                     url,
-                    data={
-                        "data": query
-                    },
+                    data={"data": query},
                     headers=headers,
                     timeout=35
                 )
 
-                candidate.raise_for_status()
+                response.raise_for_status()
 
-                overpass = candidate
+                elements = response.json().get(
+                    "elements", []
+                )
 
-                break
+                results = []
+                seen = set()
+
+                for item in elements:
+                    tags = item.get("tags", {})
+                    name = tags.get("name")
+
+                    if not name:
+                        continue
+
+                    if name.casefold() in seen:
+                        continue
+
+                    center = item.get("center", {})
+
+                    plat = item.get(
+                        "lat", center.get("lat")
+                    )
+
+                    plon = item.get(
+                        "lon", center.get("lon")
+                    )
+
+                    if plat is None or plon is None:
+                        continue
+
+                    seen.add(name.casefold())
+
+                    category = (
+                        tags.get("tourism")
+                        or tags.get("historic")
+                        or tags.get("natural")
+                        or tags.get("leisure")
+                        or tags.get("amenity")
+                        or tags.get("waterway")
+                        or "attraction"
+                    ).replace("_", " ").title()
+
+                    results.append({
+                        "name": name,
+                        "category": category,
+                        "description": (
+                            tags.get("description")
+                            or f"{category} near {city}."
+                        ),
+                        "latitude": float(plat),
+                        "longitude": float(plon),
+                        "osm_url": (
+                            "https://www.openstreetmap.org/"
+                            f"{item.get('type')}/{item.get('id')}"
+                        ),
+                        "source": "OpenStreetMap"
+                    })
+
+                    if len(results) >= 24:
+                        break
+
+                if results:
+                    return {
+                        "destination": destination_name,
+                        "places": results,
+                        "source": "OpenStreetMap contributors",
+                        "message": None
+                    }
 
             except requests.RequestException:
-
                 logging.exception(
-                    "Overpass server failed: %s",
-                    url
+                    "Overpass server failed: %s", url
                 )
 
-        # Graceful fallback
-        if overpass is None:
-
-            return {
-                "destination": matches[0].get(
-                    "display_name",
-                    city
-                ),
-
-                "places": [],
-
-                "source": "OpenStreetMap",
-
-                "message": (
-                    "Live attraction search is temporarily unavailable."
-                )
-            }
-
-        elements = overpass.json().get(
-            "elements",
-            []
+        # 3. BACKUP: Search nearby Wikipedia articles
+        logging.info(
+            "Overpass unavailable or empty. Trying Wikipedia."
         )
 
-        results = []
-        seen = set()
+        wiki_response = requests.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "geosearch",
+                "ggscoord": f"{lat}|{lon}",
+                "ggsradius": 10000,
+                "ggslimit": 50,
+                "prop": "coordinates|extracts",
+                "exintro": 1,
+                "explaintext": 1,
+                "exsentences": 2,
+                "format": "json"
+            },
+            headers=headers,
+            timeout=20
+        )
 
-        for item in elements:
+        wiki_response.raise_for_status()
 
-            tags = item.get("tags", {})
+        pages = wiki_response.json().get(
+            "query", {}
+        ).get("pages", {})
 
-            name = tags.get("name")
+        wiki_places = []
+
+        for page in pages.values():
+            coordinates = page.get("coordinates", [])
+
+            if not coordinates:
+                continue
+
+            point = coordinates[0]
+            name = page.get("title")
 
             if not name:
                 continue
 
-            if name.casefold() in seen:
-                continue
-
-            seen.add(name.casefold())
-
-            center = item.get("center", {})
-
-            plat = item.get(
-                "lat",
-                center.get("lat")
-            )
-
-            plon = item.get(
-                "lon",
-                center.get("lon")
-            )
-
-            if plat is None or plon is None:
-                continue
-
-            category = (
-                tags.get("tourism")
-                or tags.get("historic")
-                or tags.get("natural")
-                or tags.get("leisure")
-                or tags.get("amenity")
-                or tags.get("waterway")
-                or "attraction"
-            ).replace(
-                "_",
-                " "
-            ).title()
-
-            results.append({
-
+            wiki_places.append({
                 "name": name,
-
-                "category": category,
-
+                "category": "Nearby Wikipedia place",
                 "description": (
-                    tags.get("description")
-                    or f"{category} near {matches[0].get('name', city)}."
+                    page.get("extract")
+                    or f"Read more about {name}."
                 ),
-
-                "latitude": float(plat),
-
-                "longitude": float(plon),
-
+                "latitude": float(point["lat"]),
+                "longitude": float(point["lon"]),
                 "osm_url": (
-                    f"https://www.openstreetmap.org/"
-                    f"{item.get('type')}/{item.get('id')}"
+                    "https://en.wikipedia.org/?curid="
+                    f"{page.get('pageid')}"
                 ),
-
-                "source": "OpenStreetMap"
+                "source": "Wikipedia"
             })
 
-            if len(results) >= 24:
+            if len(wiki_places) >= 24:
                 break
 
+        # 4. Return backup results
+        if wiki_places:
+            return {
+                "destination": destination_name,
+                "places": wiki_places,
+                "source": "Wikipedia geosearch (backup)",
+                "message": (
+                    "Nearby places retrieved from Wikipedia "
+                    "because OpenStreetMap attraction search "
+                    "was unavailable."
+                )
+            }
+
         return {
-
-            "destination": matches[0].get(
-                "display_name",
-                city
-            ),
-
-            "places": results,
-
-            "source": "OpenStreetMap contributors",
-
+            "destination": destination_name,
+            "places": [],
+            "source": "OpenStreetMap and Wikipedia",
             "message": (
-                None
-                if results
-                else
-                "No named attractions were found nearby. "
+                "No nearby named places were found. "
                 "Try a more specific destination."
             )
         }
@@ -790,10 +829,7 @@ def destination_places(city: str):
         raise
 
     except Exception:
-
-        logging.exception(
-            "Real-place search failed"
-        )
+        logging.exception("Real-place search failed")
 
         raise HTTPException(
             502,

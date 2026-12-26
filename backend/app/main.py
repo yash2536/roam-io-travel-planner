@@ -140,12 +140,12 @@ def destination_places(city: str):
             raise HTTPException(404, "Destination could not be found. Try adding its state or country.")
         lat, lon = float(matches[0]["lat"]), float(matches[0]["lon"])
         query = (
-            f'[out:json][timeout:20];('
-            f'nwr(around:18000,{lat},{lon})["name"]["tourism"~"attraction|museum|viewpoint|zoo|theme_park|gallery|aquarium"];'
-            f'nwr(around:18000,{lat},{lon})["name"]["historic"];'
-            f'nwr(around:18000,{lat},{lon})["name"]["natural"~"beach|waterfall|cave|peak"];'
-            f'nwr(around:18000,{lat},{lon})["name"]["leisure"~"park|garden"];'
-            f'nwr(around:18000,{lat},{lon})["name"]["amenity"="place_of_worship"];'
+            f'[out:json][timeout:15];('
+            f'nwr(around:8000,{lat},{lon})["name"]["tourism"~"attraction|museum|viewpoint|zoo|theme_park|gallery|aquarium"];'
+            f'nwr(around:8000,{lat},{lon})["name"]["historic"];'
+            f'nwr(around:8000,{lat},{lon})["name"]["natural"~"beach|waterfall|cave|peak"];'
+            f'nwr(around:8000,{lat},{lon})["name"]["leisure"~"park|garden"];'
+            f'nwr(around:8000,{lat},{lon})["name"]["amenity"="place_of_worship"];'
             f');out center tags 45;'
         )
         overpass_urls = [

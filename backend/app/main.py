@@ -184,7 +184,8 @@ def destination_places(city: str):
     except HTTPException:
         raise
     except Exception:
-        raise HTTPException(502, "Real-place search is temporarily unavailable. Please try again shortly.")
+    logging.exception("Real-place search failed")
+    raise HTTPException(502, "Real-place search is temporarily unavailable. Please try again shortly.")
 
 @app.post("/api/pdf")
 def export_pdf(payload: SaveTripRequest):

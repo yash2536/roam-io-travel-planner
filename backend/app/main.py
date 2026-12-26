@@ -170,7 +170,12 @@ def destination_places(city: str):
                 logging.exception("Overpass server failed: %s", url)
 
         if overpass is None:
-            raise HTTPException(502, "Map search is temporarily unavailable.")
+    return {
+        "destination": matches[0].get("display_name", city),
+        "places": [],
+        "source": "OpenStreetMap",
+        "message": "Live attraction search is temporarily unavailable."
+    }
         overpass.raise_for_status()
         elements = overpass.json().get("elements", [])
         results, seen = [], set()

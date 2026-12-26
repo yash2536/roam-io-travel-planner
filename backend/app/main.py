@@ -125,65 +125,121 @@ def delete_trip(trip_id: int, db: Session = Depends(get_db)):
     return {"message": "Trip deleted"}
 
 
+
+
 @app.get("/api/weather")
 def weather(city: str):
     import requests
+    import time
 
     try:
+        # Step 1: Find the correct destination using OpenStreetMap
         geo_response = requests.get(
-            "https://geocoding-api.open-meteo.com/v1/search",
+            "https://nominatim.openstreetmap.org/search",
             params={
-                "name": city,
-                "count": 1,
-                "language": "en",
-                "format": "json"
+                "q": city,
+                "format": "jsonv2",
+                "limit": 5
             },
-            timeout=12
+            headers={
+                "User-Agent": "Roam.io-StudentTravelPlanner/1.1"
+            },
+            timeout=15
         )
 
         geo_response.raise_for_status()
-        geo = geo_response.json()
+        results = geo_response.json()
 
-        if not geo.get("results"):
-            raise HTTPException(404, "Location not found")
+        if not results:
+            raise HTTPException(404, "Destination not found")
 
-        place = geo["results"][0]
-
-        response = requests.get(
-            "https://api.open-meteo.com/v1/forecast",
-            params={
-                "latitude": place["latitude"],
-                "longitude": place["longitude"],
-                "current": "temperature_2m,relative_humidity_2m,precipitation,weather_code,wind_speed_10m",
-                "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,wind_speed_10m_max",
-                "timezone": "auto",
-                "forecast_days": 7
-            },
-            timeout=12
+        # Prefer an exact city-name match
+        place = next(
+            (
+                item for item in results
+                if item.get("name", "").casefold() == city.strip().casefold()
+            ),
+            results[0]
         )
 
-        response.raise_for_status()
-        data = response.json()
+        latitude = float(place["lat"])
+        longitude = float(place["lon"])
 
+        # Step 2: Request forecast with retry for rate limits
+        forecast_url = "https://api.open-meteo.com/v1/forecast"
+
+        params = {
+            "latitude": latitude,
+            "longitude": longitude,
+            "current": (
+                "temperature_2m,relative_humidity_2m,"
+                "precipitation,weather_code,wind_speed_10m"
+            ),
+            "daily": (
+                "weather_code,temperature_2m_max,temperature_2m_min,"
+                "precipitation_probability_max,precipitation_sum,"
+                "wind_speed_10m_max"
+            ),
+            "timezone": "auto",
+            "forecast_days": 7
+        }
+
+        response = None
+
+        for attempt in range(3):
+            response = requests.get(
+                forecast_url,
+                params=params,
+                timeout=20
+            )
+
+            if response.status_code == 429:
+                if attempt < 2:
+                    retry_after = response.headers.get("Retry-After")
+
+                    try:
+                        wait = min(int(retry_after), 10) if retry_after else (3 * (attempt + 1))
+                    except ValueError:
+                        wait = 3 * (attempt + 1)
+
+                    time.sleep(wait)
+                    continue
+
+                raise HTTPException(
+                    503,
+                    "Weather service is busy. Please try again later."
+                )
+
+            response.raise_for_status()
+            break
+
+        data = response.json()
         current = data.get("current", {})
         daily = data.get("daily", {})
 
+        # Step 3: Generate weather alerts
         alerts = []
         alternatives = []
 
         code = int(current.get("weather_code", 0) or 0)
 
         rain_chance = max(
-            (int(v or 0) for v in daily.get(
-                "precipitation_probability_max", []
-            )[:2]),
+            (
+                int(v or 0)
+                for v in daily.get(
+                    "precipitation_probability_max", []
+                )[:2]
+            ),
             default=0
         )
 
         max_temp = max(
-            (float(v or 0) for v in daily.get(
-                "temperature_2m_max", []
-            )[:2]),
+            (
+                float(v or 0)
+                for v in daily.get(
+                    "temperature_2m_max", []
+                )[:2]
+            ),
             default=0
         )
 
@@ -192,15 +248,14 @@ def weather(city: str):
 
         if code >= 95:
             alerts.append(
-                "Thunderstorm conditions are being reported. "
-                "Avoid exposed outdoor activities and check local advisories."
+                "Thunderstorm conditions reported. "
+                "Avoid exposed outdoor activities."
             )
-
-            alternatives = [
+            alternatives.extend([
                 "Museums and indoor attractions",
-                "Covered markets and local food experiences",
+                "Covered markets",
                 "Indoor cultural activities"
-            ]
+            ])
 
         elif (
             code in (51, 53, 55, 61, 63, 65, 80, 81, 82)
@@ -208,52 +263,41 @@ def weather(city: str):
             or rain_now >= 2
         ):
             alerts.append(
-                f"Rain is possible: the highest forecast precipitation "
-                f"probability over the next two days is {rain_chance}%."
+                f"Rain is possible. Forecast precipitation "
+                f"probability: {rain_chance}%."
             )
-
-            alternatives = [
+            alternatives.extend([
                 "Museums and galleries",
                 "Indoor heritage attractions",
-                "Covered food experiences",
-                "Indoor shopping and activities"
-            ]
+                "Covered food experiences"
+            ])
 
         if wind >= 40:
             alerts.append(
-                f"Strong winds are forecast/currently reported "
-                f"({round(wind)} km/h). Take care with boating, "
-                "water sports and exposed viewpoints."
+                f"Strong winds reported or forecast: {round(wind)} km/h."
             )
-
-            alternatives += [
+            alternatives.extend([
                 "Indoor attractions",
-                "Low-exposure city sightseeing"
-            ]
+                "Low-exposure sightseeing"
+            ])
 
         if max_temp >= 38:
             alerts.append(
-                f"High temperatures are forecast (up to "
-                f"{round(max_temp)}°C in the next two days). "
-                "Avoid strenuous outdoor activities in midday heat."
+                f"High temperatures expected: up to {round(max_temp)}°C."
             )
-
-            alternatives += [
-                "Museums and air-conditioned attractions",
-                "Indoor dining and cultural activities",
-                "Outdoor sightseeing early morning or evening"
-            ]
+            alternatives.extend([
+                "Air-conditioned attractions",
+                "Indoor dining",
+                "Early morning sightseeing"
+            ])
 
         if not alerts:
             alerts.append(
-                "No major weather-related activity warning detected "
-                "in the available forecast. Check local conditions "
-                "again before each outing."
+                "No major weather-related activity warning detected."
             )
 
         return {
-            "location": place.get("name"),
-            "country": place.get("country"),
+            "location": place.get("display_name", city),
             "current": current,
             "daily": daily,
             "alerts": alerts,
@@ -269,7 +313,7 @@ def weather(city: str):
         logging.exception("Weather service failed")
         raise HTTPException(
             502,
-            "Weather service is temporarily unavailable"
+            "Weather service is temporarily unavailable."
         )
 
 
